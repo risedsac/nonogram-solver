@@ -1,0 +1,1 @@
+{"description":"Competitive Nonogram solver: exact line propagation, probing, local search, and DFS (Node 22, TypeScript).","engines":{"node":">=22"},"license":"MIT","name":"nonogram-solver","private":true,"scripts":{"benchmark":"node scripts/benchmark.ts","start":"node main.ts","test":"node --test tests/solver.test.ts"},"type":"module","version":"1.0.0"}
