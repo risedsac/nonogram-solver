@@ -65,14 +65,15 @@ export class LineAutomaton {
   private readonly transFilled: Int16Array;
   private readonly accept: Uint8Array;
   private readonly start: number;
-  private readonly fwd: Uint8Array;
-  private readonly bwd: Uint8Array;
-  private readonly fwdActive: Int16Array;
-  private readonly fwdCounts: Uint8Array;
-  private readonly predEmpty: number[][];
-  private readonly predFilled: number[][];
-  private readonly costFwd: Int16Array;
-  private readonly costBwd: Int16Array;
+  private readonly words: number;
+  private readonly wait: Uint32Array;
+  private readonly advanceEmpty: Uint32Array;
+  private readonly advanceFilled: Uint32Array;
+  private readonly forward: Uint32Array;
+  private readonly backward: Uint32Array;
+  private readonly relaxed: Uint32Array;
+  private costFwd: Int16Array | undefined;
+  private costBwd: Int16Array | undefined;
   readonly possible: Uint8Array; // bit 1 = empty possible, bit 2 = filled possible
 
   constructor(clue: number[], length: number) {
@@ -112,119 +113,148 @@ export class LineAutomaton {
         }
       }
     }
-    this.predEmpty = Array.from({ length: count }, () => []);
-    this.predFilled = Array.from({ length: count }, () => []);
-    for (let s = 0; s < count; s++) {
-      if (this.transEmpty[s] >= 0) this.predEmpty[this.transEmpty[s]].push(s);
-      if (this.transFilled[s] >= 0) this.predFilled[this.transFilled[s]].push(s);
+    // The bitset automaton merges the two accepting states. Once the
+    // last block is complete its state waits for any trailing empties.
+    const words = Math.ceil(doneState / 32) || 1;
+    this.words = words;
+    this.wait = new Uint32Array(words);
+    this.advanceEmpty = new Uint32Array(words);
+    this.advanceFilled = new Uint32Array(words);
+    for (let state = 0; state < Math.max(1, doneState); state++) {
+      const word = state >>> 5;
+      const bit = 1 << (state & 31);
+      if (this.transEmpty[state] === state || this.accept[state]) this.wait[word] |= bit;
+      else if (this.transEmpty[state] >= 0) this.advanceEmpty[word] |= bit;
+      if (this.transFilled[state] >= 0) this.advanceFilled[word] |= bit;
     }
-    this.fwd = new Uint8Array((length + 1) * count);
-    this.bwd = new Uint8Array((length + 1) * count);
-    this.fwdActive = new Int16Array((length + 1) * count);
-    this.fwdCounts = new Uint8Array(length + 1);
-    this.costFwd = new Int16Array((length + 1) * count);
-    this.costBwd = new Int16Array((length + 1) * count);
+    this.forward = new Uint32Array((length + 1) * words);
+    this.backward = new Uint32Array(words);
+    this.relaxed = new Uint32Array(words);
     this.possible = new Uint8Array(length);
   }
 
   /**
-   * Fill `possible` from the known cells in `line` (length = this.length).
-   * Returns false on contradiction.
+   * Test feasibility from the known cells in `line`. Unless only a
+   * feasibility check was requested, also fill `possible` on success.
    */
-  solve(line: Int8Array): boolean {
+  solve(line: Int8Array, findSupports = true): boolean {
     const n = this.length;
-    const S = this.stateCount;
-    const fwd = this.fwd;
-    const bwd = this.bwd;
-    const active = this.fwdActive;
-    const counts = this.fwdCounts;
-    fwd.fill(0);
-    bwd.fill(0);
-    fwd[this.start] = 1;
-    active[0] = this.start;
-    counts[0] = 1;
-    for (let pos = 0; pos < n; pos++) {
+    const words = this.words;
+    const forward = this.forward;
+    const backward = this.backward;
+    const wait = this.wait;
+    const advanceEmpty = this.advanceEmpty;
+    const advanceFilled = this.advanceFilled;
+    // Conflict explanations reuse this table for their suffix states.
+    forward.fill(0, 0, words);
+    forward[0] = 1;
+    let next = words;
+    for (let pos = 0; pos < n; pos++, next += words) {
       const cell = line[pos];
-      const base = pos * S;
-      const next = base + S;
-      let nextCount = 0;
-      for (let i = 0; i < counts[pos]; i++) {
-        const s = active[base + i];
-        if (cell !== FILLED) {
-          const t = this.transEmpty[s];
-          if (t >= 0 && !fwd[next + t]) {
-            fwd[next + t] = 1;
-            active[next + nextCount++] = t;
-          }
-        }
-        if (cell !== EMPTY) {
-          const t = this.transFilled[s];
-          if (t >= 0 && !fwd[next + t]) {
-            fwd[next + t] = 1;
-            active[next + nextCount++] = t;
-          }
-        }
+      const empty = cell !== FILLED ? -1 : 0;
+      const filled = cell !== EMPTY ? -1 : 0;
+      let carry = 0;
+      let reachable = 0;
+      for (let w = 0; w < words; w++) {
+        const states = forward[next - words + w];
+        const advance = states & ((advanceEmpty[w] & empty) | (advanceFilled[w] & filled));
+        const successors = (states & wait[w] & empty) | (advance << 1) | carry;
+        carry = advance >>> 31;
+        forward[next + w] = successors;
+        reachable |= successors;
       }
-      counts[pos + 1] = nextCount;
-      if (nextCount === 0) return false;
+      if (reachable === 0) return false;
     }
-    const endBase = n * S;
-    let anyAccept = false;
-    let bwdActive: number[] = [];
-    for (let s = 0; s < S; s++) {
-      if (this.accept[s]) {
-        bwd[endBase + s] = 1;
-        bwdActive.push(s);
-        if (fwd[endBase + s]) anyAccept = true;
-      }
-    }
-    if (!anyAccept) return false;
-    for (let pos = n - 1; pos >= 0; pos--) {
+    const finalState = Math.max(0, this.stateCount - 2);
+    const finalBit = 1 << (finalState & 31);
+    if ((forward[n * words + (finalState >>> 5)] & finalBit) === 0) return false;
+    if (!findSupports) return true;
+
+    backward.fill(0);
+    backward[finalState >>> 5] = finalBit;
+    for (let pos = n - 1, base = pos * words; pos >= 0; pos--, base -= words) {
       const cell = line[pos];
-      const base = pos * S;
-      const nextActive: number[] = [];
-      for (const t of bwdActive) {
-        if (cell !== FILLED) {
-          for (const s of this.predEmpty[t]) {
-            if (!bwd[base + s]) {
-              bwd[base + s] = 1;
-              nextActive.push(s);
-            }
-          }
-        }
-        if (cell !== EMPTY) {
-          for (const s of this.predFilled[t]) {
-            if (!bwd[base + s]) {
-              bwd[base + s] = 1;
-              nextActive.push(s);
-            }
-          }
-        }
+      const empty = cell !== FILLED ? -1 : 0;
+      const filled = cell !== EMPTY ? -1 : 0;
+      let carry = 0;
+      let supportEmpty = 0;
+      let supportFilled = 0;
+      for (let w = words - 1; w >= 0; w--) {
+        const states = backward[w];
+        const shifted = (states >>> 1) | carry;
+        carry = states << 31;
+        const allowEmpty = ((states & wait[w]) | (shifted & advanceEmpty[w])) & empty;
+        const allowFilled = shifted & advanceFilled[w] & filled;
+        backward[w] = allowEmpty | allowFilled;
+        supportEmpty |= forward[base + w] & allowEmpty;
+        supportFilled |= forward[base + w] & allowFilled;
       }
-      bwdActive = nextActive;
-    }
-    this.possible.fill(0);
-    for (let pos = 0; pos < n; pos++) {
-      const cell = line[pos];
-      const base = pos * S;
-      const next = base + S;
-      let mask = 0;
-      for (let i = 0; i < counts[pos]; i++) {
-        const s = active[base + i];
-        if (cell !== FILLED) {
-          const t = this.transEmpty[s];
-          if (t >= 0 && bwd[next + t]) mask |= 1;
-        }
-        if (cell !== EMPTY) {
-          const t = this.transFilled[s];
-          if (t >= 0 && bwd[next + t]) mask |= 2;
-        }
-        if (mask === 3) break;
-      }
-      if (mask === 0) return false;
-      this.possible[pos] = mask;
+      this.possible[pos] = Number(supportEmpty !== 0) + 2 * Number(supportFilled !== 0);
     }
     return true;
+  }
+
+  /**
+   * Mark known cells sufficient to explain an infeasible line. At each
+   * position, drop its restriction if the already-relaxed prefix still
+   * cannot connect to the original suffix. A forced cell's opposite value
+   * can be held fixed to explain the implication.
+   */
+  explainContradiction(line: Int8Array, retained: Uint8Array, fixed = -1): void {
+    const words = this.words;
+    const suffix = this.forward;
+    const wait = this.wait;
+    const advanceEmpty = this.advanceEmpty;
+    const advanceFilled = this.advanceFilled;
+    const end = this.length * words;
+    suffix.fill(0, end);
+    const finalState = Math.max(0, this.stateCount - 2);
+    suffix[end + (finalState >>> 5)] = 1 << (finalState & 31);
+    for (let pos = this.length - 1, base = end - words; pos >= 0; pos--, base -= words) {
+      const empty = line[pos] !== FILLED ? -1 : 0;
+      const filled = line[pos] !== EMPTY ? -1 : 0;
+      let carry = 0;
+      for (let w = words - 1; w >= 0; w--) {
+        const states = suffix[base + words + w];
+        const shifted = (states >>> 1) | carry;
+        carry = states << 31;
+        suffix[base + w] = (((states & wait[w]) | (shifted & advanceEmpty[w])) & empty) |
+          (shifted & advanceFilled[w] & filled);
+      }
+    }
+
+    const prefix = this.backward;
+    const relaxed = this.relaxed;
+    prefix.fill(0);
+    prefix[0] = 1;
+    for (let pos = 0, next = words; pos < this.length; pos++, next += words) {
+      const cell = line[pos];
+      let compatible = 0;
+      let carry = 0;
+      for (let w = 0; w < words; w++) {
+        const states = prefix[w];
+        const advances = states & (advanceEmpty[w] | advanceFilled[w]);
+        const successors = (states & wait[w]) | (advances << 1) | carry;
+        carry = advances >>> 31;
+        relaxed[w] = successors;
+        compatible |= successors & suffix[next + w];
+      }
+      const keep = cell !== UNKNOWN && (pos === fixed || compatible !== 0);
+      retained[pos] = Number(keep);
+      if (!keep) {
+        prefix.set(relaxed);
+        continue;
+      }
+      const advance = cell === FILLED ? advanceFilled : advanceEmpty;
+      const empty = cell === EMPTY ? -1 : 0;
+      carry = 0;
+      for (let w = 0; w < words; w++) {
+        const states = prefix[w];
+        const advances = states & advance[w];
+        prefix[w] = (states & wait[w] & empty) | (advances << 1) | carry;
+        carry = advances >>> 31;
+      }
+    }
   }
 
   /**
@@ -237,8 +267,8 @@ export class LineAutomaton {
     const n = this.length;
     const S = this.stateCount;
     const INF = 30000;
-    const fwd = this.costFwd;
-    const bwd = this.costBwd;
+    const fwd = this.costFwd ??= new Int16Array((n + 1) * S);
+    const bwd = this.costBwd ??= new Int16Array((n + 1) * S);
     fwd.fill(INF);
     bwd.fill(INF);
     fwd[this.start] = 0;
@@ -567,6 +597,8 @@ export class NonogramSolver {
       score: number;
     }
     const scored: Scored[] = [];
+    let bestIndex = -1;
+    let bestScore = Number.NEGATIVE_INFINITY;
     for (let r = 0; r < H; r++) {
       if (rowUnknown[r] === 0) continue;
       const base = r * W;
@@ -587,9 +619,17 @@ export class NonogramSolver {
           2 / (rowUnknown[r] + colUnknown[c]) + 1 / Math.min(rowUnknown[r], colUnknown[c]);
         const balance = 1 - Math.abs(p - 0.5) * 2;
         const score = tightness * (0.55 + 0.45 * balance) + neighbours * 0.004;
-        scored.push({ index: idx, score });
+        if (limit === 1) {
+          if (score > bestScore) {
+            bestScore = score;
+            bestIndex = idx;
+          }
+        } else {
+          scored.push({ index: idx, score });
+        }
       }
     }
+    if (limit === 1) return bestIndex < 0 ? [] : [bestIndex];
     scored.sort((a, b) => b.score - a.score || a.index - b.index);
     // Keep some diversity: at most 2 candidates per row and per column.
     const perRow = new Int32Array(H);

@@ -13,6 +13,7 @@
 // grids to stdout or --out=<dir>; see --help.
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
+import { solveContestBatch } from "./src/contest.ts";
 import { discoverInputFiles, formatGrid, parsePuzzleTexts } from "./src/io.ts";
 import { solvePuzzle, verifySolution, type Puzzle } from "./src/solver.ts";
 
@@ -100,25 +101,6 @@ function loadPuzzles(options: CliOptions): NamedPuzzle[] {
   return named;
 }
 
-/**
- * Deterministic per-instance work budget, scaled by grid area. Sized so
- * the whole 10-instance set finishes well inside the 60 s wall on 1 CPU
- * (practice set: see README), leaving headroom for a harder draw and a
- * slower sandbox. Work caps only — no clock reads in this path.
- */
-function contestBudget(puzzle: Puzzle): {
-  maxNodes: number;
-  maxLinesProcessed: number;
-  maxLocalSearchSteps: number;
-} {
-  const area = puzzle.width * puzzle.height;
-  return {
-    maxNodes: 4000,
-    maxLinesProcessed: Math.max(16000, area * 5),
-    maxLocalSearchSteps: Math.max(6000, area * 2),
-  };
-}
-
 function emptyGridText(width: number, height: number): string {
   return Array.from({ length: height }, () => ".".repeat(width)).join("\n");
 }
@@ -143,45 +125,47 @@ function contestMain(): void {
     );
     return; // exit 0: nothing answerable, but never crash the run
   }
+  const instances: NamedPuzzle[] = [];
+  const writeSolution = (id: string, grid: string): void => {
+    mkdirSync(join(outputDir, id), { recursive: true });
+    writeFileSync(join(outputDir, id, "solution.txt"), grid + "\n");
+  };
   for (const id of ids) {
-    let text: string | null = null;
+    let text = "";
     try {
       text = readFileSync(join(inputDir, id, "puzzle.txt"), "utf8");
       const [puzzle] = parsePuzzleTexts(text, `${id}/puzzle.txt`);
-      const result = solvePuzzle(puzzle, contestBudget(puzzle));
-      const verified = result.solved && verifySolution(puzzle, result.grid);
-      console.error(
-        `${id} ${puzzle.width}x${puzzle.height} solved=${result.solved} ` +
-          `verified=${verified} known=${result.known}/${result.total} ` +
-          `nodes=${result.nodes} lines=${result.linesProcessed} ` +
-          `localSteps=${result.localSearchSteps}`,
-      );
-      mkdirSync(join(outputDir, id), { recursive: true });
-      writeFileSync(
-        join(outputDir, id, "solution.txt"),
-        formatGrid(result.grid, puzzle.width, puzzle.height, ".") + "\n",
-      );
+      instances.push({ name: id, puzzle });
     } catch (error) {
-      // Per-instance failure must not prevent other answers: fall back to
-      // an all-empty grid of the declared size when we can read it.
-      console.error(
-        `${id} error: ${error instanceof Error ? error.message : String(error)}`,
-      );
-      try {
-        const header = (text ?? "").trim().split(/\s+/).map(Number);
-        const [width, height] = header;
-        if (Number.isInteger(width) && Number.isInteger(height) && width > 0 && height > 0) {
-          mkdirSync(join(outputDir, id), { recursive: true });
-          writeFileSync(
-            join(outputDir, id, "solution.txt"),
-            emptyGridText(width, height) + "\n",
-          );
+      console.error(`${id} error: ${error instanceof Error ? error.message : String(error)}`);
+      // Try to answer a malformed instance using its declared dimensions.
+      const [width, height] = text.trim().split(/\s+/).map(Number);
+      if (Number.isInteger(width) && Number.isInteger(height) && width > 0 && height > 0) {
+        try {
+          writeSolution(id, emptyGridText(width, height));
+        } catch (error) {
+          console.error(`${id} error: ${error instanceof Error ? error.message : String(error)}`);
         }
-      } catch {
-        // Nothing more we can do for this instance.
       }
     }
   }
+
+  const results = solveContestBatch(instances.map(({ puzzle }) => puzzle));
+  instances.forEach(({ name, puzzle }, index) => {
+    const result = results[index];
+    console.error(
+      `${name} ${puzzle.width}x${puzzle.height} solved=${result.solved} ` +
+        `verified=${result.solved} known=${result.known}/${result.grid.length} ` +
+        `attempts=${result.attempts} nodes=${result.decisions} ` +
+        `lineWork=${result.lineWork} sweeps=${result.sweeps}`,
+    );
+    if (result.error) console.error(`${name} error: ${result.error}`);
+    try {
+      writeSolution(name, formatGrid(result.grid, puzzle.width, puzzle.height, "."));
+    } catch (error) {
+      console.error(`${name} error: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  });
 }
 
 function main(): void {

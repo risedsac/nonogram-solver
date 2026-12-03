@@ -16,10 +16,9 @@ MAKEFUN_INPUT_DIR=practice/input MAKEFUN_OUTPUT_DIR=out node main.ts  # local ru
 Each instance directory under the input root (sorted) is answered with a
 `solution.txt` of `#`/`.` rows (undecided cells become `.`), creating
 output directories as needed. Solving is budgeted by deterministic work
-caps (search nodes, line-DP evaluations, local-search steps, scaled by
-grid area) — the contest path never reads the wall clock, so repeated
-runs are byte-identical. A best-effort grid is written for every instance
-and the exit code is 0 even if a puzzle is not fully solved.
+caps on line work, clause processing, belief sweeps, and decisions.
+Repeated runs produce byte-identical files. A best-effort grid is written
+for every instance and the exit code is 0 even if a puzzle is unfinished.
 
 CLI mode (arguments given) is for local experimentation:
 
@@ -47,79 +46,69 @@ concatenated puzzles per file are also accepted in CLI mode.
 
 ## Algorithm
 
-- **Exact line propagation.** Each clue line is compiled to an automaton
-  over (block index, current run length). A forward/backward DP computes,
-  for every cell, the values occurring in at least one completion
-  consistent with the known cells (generalized arc consistency). Singleton
-  cells are forced; empty value sets are contradictions. Propagation runs
-  to a fixed point with a dirty-line queue.
-- **Probing / lookahead.** Candidate cells (tight lines, balanced fill
-  probability, known neighbours) are tried with both values. A
-  contradiction forces the other value; cells forced identically under
-  both values are applied unconditionally (common consequences). Probing
-  depth adapts to search depth and remaining unknowns, and its results
-  double as strong-branching scores.
-- **Search.** Depth-first branching on the most informative probed cell,
-  with value ordering from probing cuts, row/column fill probabilities,
-  and (when available) a local-search guide assignment.
-- **Local search.** Sparse random puzzles barely propagate, so when
-  propagation decides under 2% of the grid, a min-conflicts phase runs
-  first: line cost is the minimum flips to a clue-matching pattern
-  (min-plus DP giving every cell's flip delta in one pass), with tabu,
-  noise moves, restarts, and perturbation of the best assignment. Its best
-  assignment then guides exact-search value ordering.
-- **Work budgeting.** Contest runs cap search nodes, line-DP evaluations,
-  and local-search steps per instance (scaled by grid area); when a cap
-  is spent the most-decided partial grid seen is returned as best effort.
-  No wall-clock reads and no unseeded randomness in that path, so two
-  executions produce byte-identical output. (CLI mode additionally
-  accepts a wall-clock `--time-ms` budget.)
+- **Exact propagation.** Bitsets represent the reachable states of each
+  line's clue automaton. Forward and backward passes check feasibility
+  and identify forced cells. Only affected rows and columns are queued.
+- **Branch ordering.** The search alternates weighted row and column
+  marginals. A dynamic program sums compatible placements of each block.
+  The resulting probabilities and recent conflict activity select the
+  next cell and its preferred value. Only exact constraints force cells.
+- **Conflict learning.** The solver tracks assignments and their causes
+  on a trail. When a line contradicts the clues, it drops redundant
+  premises, resolves the remaining causes into a learned clause, and
+  backjumps to the level where that clause forces an assignment. Two
+  watched literals limit the clauses checked after each assignment.
+- **Contest budget.** Every puzzle gets a size-based work cap on the first
+  pass. Two passes with different branch orders retry unfinished puzzles.
+  The final passes spend additional work on at most three and then two
+  puzzles, ranked by how much of the grid the solver could consistently
+  assign. For the ten-puzzle contest mix, the combined caps are 1,266,000
+  units of line work, 12,150 belief sweeps, and 102,400 decisions. The
+  contest path uses no clock reads or random draws.
+
+The explicit-file CLI uses the original probing and DFS solver with the
+same bitset line propagation and its optional wall-clock limit.
 
 ## Tests and benchmarks
 
 ```sh
-node --test tests/solver.test.ts   # 11 tests
-node scripts/benchmark.ts blob 3000 6000   # structured planted grids
-node scripts/benchmark.ts 0.6 1000 6000    # Bernoulli planted grids, density 0.6
-node scripts/benchmark.ts 0.55 1000 6000
-node scripts/benchmark.ts 0.5 1000 6000
+npm test
+node scripts/benchmark.ts 0.51 1000 contest
+node scripts/benchmark.ts 0.55 6767 contest
+node scripts/benchmark.ts blob 3000 6000
 ```
 
-The benchmark set mirrors the described contest shape: 2 puzzles each at
-~15–25, 20–30, and 40–50 per side, plus 4 at 60–70 per side, generated
-from planted grids; every returned solution is verified against the
-clues. Observed on the development machine (6 s cap per puzzle):
+The `contest` benchmark uses the same batch solver as `node main.ts`
+and verifies every completed solution against the clues. The table
+compares the no-argument contest entry point before and after the change
+on identical planted grids, using Node 26.13.1 pinned to one logical CPU
+on an Intel Core i7-11850H. Each set has ten puzzles, including four with
+60–70 cells per side. The baseline is commit `33c898e`.
 
-| Planted grids | Solved | Total time |
-| --- | --- | --- |
-| Structured blobs | 10/10 | ~0.19 s |
-| Bernoulli density 0.65 | 10/10 | ~0.29 s |
-| Bernoulli density 0.60 | 10/10 | ~0.57 s |
-| Bernoulli density 0.55 | 6/10 (the four 60–70 puzzles time out) | ~24.5 s |
-| Bernoulli density 0.50 | 4/10 (40+ puzzles time out) | ~46 s at cap |
+| Density | Base seeds | Baseline solved | Current solved | Baseline large | Current large |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 0.50 | 1000, 2026 | 7/20 | 18/20 | 0/8 | 6/8 |
+| 0.51 | 1000, 2718, 73021 | 12/30 | 30/30 | 0/12 | 12/12 |
+| 0.53 | 1000, 31415, 104729 | 13/30 | 30/30 | 0/12 | 12/12 |
+| 0.55 | 1000, 6767, 196613 | 17/30 | 30/30 | 0/12 | 12/12 |
+| **Total** | | **49/110** | **108/110** | **0/44** | **42/44** |
 
-Honest limitation: large (60–70) independent-Bernoulli planted grids at
-density ≲0.55 barely propagate (under 1% of cells forced) and remain
-unsolved within a per-puzzle budget of a few seconds; the solver returns
-its best partial grid for those. Denser or picture-like grids — where line
-solving decides a substantial share — solve in well under a second each.
-
-On the make.fun practice set (contest mode, 1 CPU) this solves and
-verifies 5 of 10 instances (the four small ones plus one 49×40) in
-~16 s total across two byte-identical runs; the ~0.51-density 44×43 and
-60–69-side instances return best-effort grids.
+Elapsed time per ten-puzzle set went from 8.7–11.9 s to 0.4–3.0 s.
+On 12 additional 0.51-density sets, 119/120 puzzles solved, including
+47/48 large puzzles. All 110 output files in the comparison matched
+byte-for-byte on a rerun. Three single-core stress sets with more
+failures and retries took 9.5–10.4 s. Actual contest timing depends on the
+sandbox CPU and Node version.
 
 ## Layout
 
-- `main.ts` — CLI entry point, budget allocation, output.
-- `src/solver.ts` — solver core (line automaton, propagation, probing,
-  local search, DFS, verification). No IO.
-- `src/io.ts` — parsing, input discovery, grid formatting (adaptation
-  point for the real contest contract).
-- `tests/solver.test.ts` — brute-force checks of the line DP and flip
-  deltas, solver tests across sizes/densities, IO parsing tests.
-- `scripts/benchmark.ts`, `scripts/synthetic.ts` — planted-grid benchmark
-  and deterministic generators.
+- `main.ts` — contest and CLI entry points.
+- `src/contest.ts` — deterministic work allocation across the batch.
+- `src/learning.ts`, `src/beliefs.ts` — contest search and branch ordering.
+- `src/solver.ts` — exact line automaton, CLI solver, clue verification.
+- `src/io.ts` — puzzle parsing, CLI input discovery, grid formatting.
+- `tests/solver.test.ts` — line propagation, solver, and IO tests.
+- `scripts/benchmark.ts`, `scripts/synthetic.ts` — benchmark and planted grids.
 
 ## License
 

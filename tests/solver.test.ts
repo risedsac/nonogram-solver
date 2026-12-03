@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { LineBeliefs } from "../src/beliefs.ts";
+import { solveContestBatch } from "../src/contest.ts";
 import { formatGrid, parsePuzzleTexts } from "../src/io.ts";
 import {
   LineAutomaton,
@@ -211,4 +213,77 @@ test("rejects malformed input with a clear error", () => {
     () => parsePuzzleTexts("2 2\n5\n0\n0\n0\n"),
     /does not fit|total/,
   );
+});
+
+test("bitset propagation crosses automaton word boundaries", () => {
+  const clue = [31, 30, 1, 29, 4, 6];
+  const planted = clue.flatMap((size) => [...new Array<number>(size).fill(1), 0, 0]);
+  const holes = [0, 30, 31, 32, 63, 64, 65, 96, 97];
+  const line = Int8Array.from(planted);
+  for (const hole of holes) line[hole] = -1;
+  const automaton = new LineAutomaton(clue, line.length);
+  assert.equal(automaton.solve(line), true);
+
+  const expected = Uint8Array.from(line, v => v < 0 ? 0 : 1 << v);
+  for (let mask = 0; mask < 1 << holes.length; mask++) {
+    const candidate = planted.slice();
+    holes.forEach((hole, i) => { candidate[hole] = (mask >> i) & 1; });
+    if (JSON.stringify(clueOfLine(candidate)) !== JSON.stringify(clue)) continue;
+    for (const hole of holes) expected[hole] |= 1 << candidate[hole];
+  }
+  assert.deepEqual(automaton.possible, expected);
+
+  const impossible = new Int8Array(line.length).fill(0);
+  impossible.fill(1, line.length - 6);
+  automaton.explainContradiction(impossible, new Uint8Array(line.length));
+  assert.equal(automaton.solve(impossible), false);
+  assert.equal(automaton.solve(line), true);
+  assert.deepEqual(automaton.possible, expected);
+});
+
+test("a line explanation keeps enough assignments to refute the opposite value", () => {
+  const automaton = new LineAutomaton([3], 6);
+  const line = new Int8Array([1, -1, 0, -1, -1, 1]);
+  const retained = new Uint8Array(line.length);
+
+  // Here the final filled cell is redundant because the first cell is filled.
+  automaton.explainContradiction(line, retained, 2);
+  const explanation = Int8Array.from(line, (value, i) => retained[i] ? value : -1);
+  assert.deepEqual([...explanation], [1, -1, 0, -1, -1, -1]);
+  assert.equal(automaton.solve(explanation), false);
+  explanation[0] = -1;
+  assert.equal(automaton.solve(explanation), true);
+});
+
+test("weighted line marginals agree with enumerated placements", () => {
+  const random = rng(16);
+  for (let trial = 0; trial < 45; trial++) {
+    const n = 8;
+    const planted = Array.from({ length: n }, () => Number(random() < 0.5));
+    const clue = clueOfLine(planted);
+    const known = Int8Array.from(planted, v => random() < 0.4 ? v : -1);
+    const odds = Float64Array.from(planted, () => 0.2 + random() * 4);
+    const actual = new Float64Array(n);
+    new LineBeliefs(clue, n).marginals(known, odds, actual);
+    const expected = new Float64Array(n);
+    let total = 0;
+    for (const pattern of brutePatterns(n, clue)) {
+      if (!pattern.every((v, i) => known[i] < 0 || known[i] === v)) continue;
+      let weight = 1;
+      for (let i = 0; i < n; i++) if (known[i] < 0 && pattern[i] === 1) weight *= odds[i];
+      for (let i = 0; i < n; i++) if (pattern[i] === 1) expected[i] += weight;
+      total += weight;
+    }
+    for (let i = 0; i < n; i++) assert.ok(Math.abs(actual[i] - expected[i] / total) < 1e-9);
+  }
+});
+
+test("contest work budgets solve and repeat a large planted puzzle", () => {
+  const { puzzle } = plantedPuzzle(64, 61, 0.51, 1000 + 7 * 7919);
+  const [first] = solveContestBatch([puzzle]);
+  const [second] = solveContestBatch([puzzle]);
+  assert.equal(first.solved, true);
+  assert.equal(verifySolution(puzzle, first.grid), true);
+  assert.ok(first.decisions > 0 && first.sweeps > 0);
+  assert.deepEqual(second, first);
 });
