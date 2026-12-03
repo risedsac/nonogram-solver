@@ -3,9 +3,10 @@
 // depth-first search with strong-branching heuristics.
 //
 // Grid encoding: Int8Array, row-major; -1 unknown, 0 empty, 1 filled.
-// The solver is deterministic for a given puzzle whenever it finishes inside
-// its time budget (tie-breaking never uses randomness). Only a timeout
-// fallback can depend on wall-clock timing.
+// The solver is deterministic for a given puzzle under a work budget
+// (maxNodes / maxLinesProcessed / maxLocalSearchSteps): tie-breaking never
+// uses unseeded randomness and the wall clock is only read when a caller
+// explicitly passes a deadline/time limit (CLI/test convenience).
 
 export interface Puzzle {
   width: number;
@@ -21,6 +22,10 @@ export interface SolveOptions {
   timeLimitMs?: number;
   /** Cap on search nodes (branch points). Default: unbounded. */
   maxNodes?: number;
+  /** Cap on line-DP evaluations (propagation work). Default: unbounded. */
+  maxLinesProcessed?: number;
+  /** Cap on min-conflicts local-search steps. Default: unbounded. */
+  maxLocalSearchSteps?: number;
   /** Set false to disable probing (pure propagation + branching). */
   probing?: boolean;
   /** Set false to disable the local-search phase. */
@@ -325,6 +330,8 @@ export class NonogramSolver {
   private readonly lineScratch: Int8Array;
   private deadline = Number.POSITIVE_INFINITY;
   private maxNodes = Number.POSITIVE_INFINITY;
+  private maxLinesProcessed = Number.POSITIVE_INFINITY;
+  private maxLocalSearchSteps = Number.POSITIVE_INFINITY;
   private probingEnabled = true;
   private nodes = 0;
   private probes = 0;
@@ -347,13 +354,30 @@ export class NonogramSolver {
   }
 
   solve(options: SolveOptions = {}): SolveResult {
-    const started = performance.now();
+    // Only touch the wall clock when a deadline was explicitly requested;
+    // work-budget runs (the contest path) must not read it at all.
+    const clockMode =
+      options.deadlineMs !== undefined || options.timeLimitMs !== undefined;
+    const started = clockMode ? performance.now() : 0;
     this.deadline =
       options.deadlineMs ??
       (options.timeLimitMs !== undefined
         ? started + options.timeLimitMs
         : Number.POSITIVE_INFINITY);
     this.maxNodes = options.maxNodes ?? Number.POSITIVE_INFINITY;
+    this.maxLinesProcessed =
+      options.maxLinesProcessed ?? Number.POSITIVE_INFINITY;
+    this.maxLocalSearchSteps =
+      options.maxLocalSearchSteps ?? Number.POSITIVE_INFINITY;
+    if (!clockMode) {
+      // Deterministic default work caps so a budget-less run still ends.
+      const area = this.width * this.height;
+      if (!Number.isFinite(this.maxLocalSearchSteps))
+        this.maxLocalSearchSteps = Math.max(20000, area * 6);
+      if (!Number.isFinite(this.maxLinesProcessed))
+        this.maxLinesProcessed = Math.max(50000, area * 20);
+      if (!Number.isFinite(this.maxNodes)) this.maxNodes = 20000;
+    }
     this.probingEnabled = options.probing !== false;
     this.nodes = 0;
     this.probes = 0;
@@ -383,10 +407,10 @@ export class NonogramSolver {
         const knownFraction = initialChanged / total;
         const localFirst = localEnabled && knownFraction < 0.02;
         if (localFirst) {
-          const now = performance.now();
           const localDeadline = Number.isFinite(this.deadline)
-            ? now + Math.max(0, (this.deadline - now) * 0.35)
-            : now + 15000;
+            ? performance.now() +
+              Math.max(0, (this.deadline - performance.now()) * 0.35)
+            : Number.POSITIVE_INFINITY;
           result = this.localSearch(grid, localDeadline, options.seed);
         }
         if (result === null && !this.outOfTime()) {
@@ -394,7 +418,7 @@ export class NonogramSolver {
         }
       }
     }
-    const elapsedMs = performance.now() - started;
+    const elapsedMs = clockMode ? performance.now() - started : 0;
     const finalGrid = result ?? this.bestGrid;
     const known = countKnown(finalGrid);
     return {
@@ -419,8 +443,17 @@ export class NonogramSolver {
     }
   }
 
+  /** True when any budget (work caps, or an explicit deadline) is spent. */
   private outOfTime(): boolean {
     if (this.timedOut) return true;
+    if (
+      this.nodes >= this.maxNodes ||
+      this.linesProcessed >= this.maxLinesProcessed
+    ) {
+      this.timedOut = true;
+      return true;
+    }
+    if (!Number.isFinite(this.deadline)) return false;
     // performance.now() on every node is wasteful; sample it.
     if ((++this.timeCheckCounter & 63) !== 0) return false;
     if (performance.now() >= this.deadline) {
@@ -781,7 +814,13 @@ export class NonogramSolver {
     let bestCost = Number.POSITIVE_INFINITY;
     let step = 0;
     for (let restart = 0; ; restart++) {
-      if (restart > 0 && performance.now() >= localDeadline) break;
+      if (this.localSearchSteps >= this.maxLocalSearchSteps) break;
+      if (
+        restart > 0 &&
+        Number.isFinite(localDeadline) &&
+        performance.now() >= localDeadline
+      )
+        break;
       if (restart % 2 === 1 && bestAssignment !== null) {
         // Perturb the best assignment found so far.
         grid.set(bestAssignment);
@@ -814,7 +853,12 @@ export class NonogramSolver {
       while (sinceImprovement < stagnationLimit) {
         step++;
         this.localSearchSteps++;
-        if ((step & 255) === 0 && performance.now() >= localDeadline) {
+        if (
+          this.localSearchSteps >= this.maxLocalSearchSteps ||
+          ((step & 255) === 0 &&
+            Number.isFinite(localDeadline) &&
+            performance.now() >= localDeadline)
+        ) {
           if (bestAssignment !== null) this.guide = bestAssignment;
           return null;
         }

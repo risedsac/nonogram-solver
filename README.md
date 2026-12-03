@@ -6,23 +6,31 @@ No dependencies. Designed for a run that answers 10 puzzles (roughly
 
 ## Usage
 
+Contest mode (no arguments, as make.fun runs it: `node /bot/main.ts`):
+
 ```sh
-node main.ts                      # discover puzzle.txt / puzzles/ / input/, else stdin
-node main.ts puzzle.txt           # explicit file
-node main.ts puzzles/ --out=solutions/
-cat puzzle.txt | node main.ts     # stdin
-node main.ts --time-ms=55000      # total budget across all puzzles (default)
+node main.ts   # reads /input/<id>/puzzle.txt, writes /output/<id>/solution.txt
+MAKEFUN_INPUT_DIR=practice/input MAKEFUN_OUTPUT_DIR=out node main.ts  # local run
 ```
 
-Output grids use `#` for filled and `.` for empty, one row per line,
-blank-line separated on stdout (or `<name>.solution.txt` files with
-`--out`). Progress logs go to stderr. If a puzzle cannot be finished inside
-its share of the budget, the best partial grid found is emitted with `?`
-for undecided cells (`--unknown=<char>` to change) instead of hanging.
-The total budget is split across puzzles in proportion to grid area, and
-unused time rolls over to later puzzles.
+Each instance directory under the input root (sorted) is answered with a
+`solution.txt` of `#`/`.` rows (undecided cells become `.`), creating
+output directories as needed. Solving is budgeted by deterministic work
+caps (search nodes, line-DP evaluations, local-search steps, scaled by
+grid area) — the contest path never reads the wall clock, so repeated
+runs are byte-identical. A best-effort grid is written for every instance
+and the exit code is 0 even if a puzzle is not fully solved.
 
-## Input format (assumed — see uncertainty note)
+CLI mode (arguments given) is for local experimentation:
+
+```sh
+node main.ts puzzle.txt           # explicit file
+node main.ts puzzles/ --out=solutions/
+cat puzzle.txt | node main.ts -   # stdin
+node main.ts --time-ms=55000 puzzle.txt  # wall-clock budget (CLI only)
+```
+
+## Input format
 
 ```text
 <width> <height>
@@ -35,18 +43,7 @@ Each clue line lists block lengths separated by whitespace or commas;
 must be written as `0`/`-`, since trailing blank lines are ambiguous).
 Count-prefixed clue lines (`<k> <block1> ... <blockk>`), JSON
 (`{width, height, rowClues, colClues}`), section headers, and multiple
-concatenated puzzles per file are also accepted. Input discovery checks
-explicit paths, `$NONOGRAM_INPUT` (and similar env vars), then
-`puzzle.txt`, `puzzles/`, `input/`, `instances/`, `data/`, `bot/...`,
-`/bot/...`, and finally stdin.
-
-> **IO uncertainty:** the exact contest file layout / IO contract was not
-> confirmed when this was written. The layouts above are defensive guesses,
-> **not** a claim about the contest kit. The single adaptation point is
-> `src/io.ts` (`parsePuzzleTexts`, `discoverInputFiles`, `formatGrid`)
-> plus the output wiring in `main.ts`; the solver core in `src/solver.ts`
-> is independent of IO and should not need changes once the real contract
-> is known.
+concatenated puzzles per file are also accepted in CLI mode.
 
 ## Algorithm
 
@@ -71,10 +68,12 @@ explicit paths, `$NONOGRAM_INPUT` (and similar env vars), then
   (min-plus DP giving every cell's flip delta in one pass), with tabu,
   noise moves, restarts, and perturbation of the best assignment. Its best
   assignment then guides exact-search value ordering.
-- **Time budgeting.** Every phase respects a deadline; on timeout the
-  most-decided partial grid seen is returned as best effort. Output is
-  deterministic whenever solving finishes inside the budget (seeded
-  tie-breaking only; no unseeded randomness).
+- **Work budgeting.** Contest runs cap search nodes, line-DP evaluations,
+  and local-search steps per instance (scaled by grid area); when a cap
+  is spent the most-decided partial grid seen is returned as best effort.
+  No wall-clock reads and no unseeded randomness in that path, so two
+  executions produce byte-identical output. (CLI mode additionally
+  accepts a wall-clock `--time-ms` budget.)
 
 ## Tests and benchmarks
 
@@ -104,6 +103,11 @@ density ≲0.55 barely propagate (under 1% of cells forced) and remain
 unsolved within a per-puzzle budget of a few seconds; the solver returns
 its best partial grid for those. Denser or picture-like grids — where line
 solving decides a substantial share — solve in well under a second each.
+
+On the make.fun practice set (contest mode, 1 CPU) this solves and
+verifies 5 of 10 instances (the four small ones plus one 49×40) in
+~16 s total across two byte-identical runs; the ~0.51-density 44×43 and
+60–69-side instances return best-effort grids.
 
 ## Layout
 
