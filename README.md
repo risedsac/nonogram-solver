@@ -49,22 +49,30 @@ concatenated puzzles per file are also accepted in CLI mode.
 - **Exact propagation.** Bitsets represent the reachable states of each
   line's clue automaton. Forward and backward passes check feasibility
   and identify forced cells. Only affected rows and columns are queued.
+  Two-word automata keep their active states in local variables, and
+  fully assigned lines use a single walk through their automaton.
 - **Branch ordering.** The search alternates weighted row and column
   marginals. A dynamic program sums compatible placements of each block.
   The resulting probabilities and recent conflict activity select the
-  next cell and its preferred value. Only exact constraints force cells.
+  next cell and its preferred value. Known empty cells bound the starts
+  considered for each block. Only exact constraints force cells.
 - **Conflict learning.** The solver tracks assignments and their causes
   on a trail. When a line contradicts the clues, it drops redundant
   premises, resolves the remaining causes into a learned clause, and
   backjumps to the level where that clause forces an assignment. Two
-  watched literals limit the clauses checked after each assignment.
+  watched literals limit the clauses checked after each assignment. Some
+  retries also remove literals whose line reasons follow from earlier
+  assignments in the learned clause.
 - **Contest budget.** Every puzzle gets a size-based work cap on the first
-  pass. Two passes with different branch orders retry unfinished puzzles.
-  The final passes spend additional work on at most three and then two
-  puzzles, ranked by how much of the grid the solver could consistently
-  assign. For the ten-puzzle contest mix, the combined caps are 1,266,000
-  units of line work, 12,150 belief sweeps, and 102,400 decisions. The
-  contest path uses no clock reads or random draws.
+  pass. Two passes with different branch orders retry unfinished puzzles,
+  followed by extra passes for the three and then two closest to a full
+  grid. The remaining puzzles share up to 2,000,000 units of line work,
+  76,000,000 units of clause work, 9,200 belief sweeps, and 100,000
+  decisions. The fallback budget scales down for batches above 44,000
+  cells combined. Fallbacks vary belief weighting and conflict
+  activity, reuse the best partial grid to guide guesses, or restart from
+  the root while retaining learned clauses. The contest path uses no
+  clock reads or random draws.
 
 The explicit-file CLI uses the original probing and DFS solver with the
 same bitset line propagation and its optional wall-clock limit.
@@ -76,29 +84,30 @@ npm test
 node scripts/benchmark.ts 0.51 1000 contest
 node scripts/benchmark.ts 0.55 6767 contest
 node scripts/benchmark.ts blob 3000 6000
+taskset -c 0 node scripts/contest-suite.ts
 ```
 
 The `contest` benchmark uses the same batch solver as `node main.ts`
-and verifies every completed solution against the clues. The table
-compares the no-argument contest entry point before and after the change
-on identical planted grids, using Node 26.13.1 pinned to one logical CPU
-on an Intel Core i7-11850H. Each set has ten puzzles, including four with
-60–70 cells per side. The baseline is commit `33c898e`.
+and verifies solutions against the clues. `contest-suite.ts` compares the
+same planted inputs in batches of ten, verifies the formatted grids, and
+prints their SHA-256 hashes. Use `round1`, `near-half`, `large`, or `stress`
+to select groups. The baseline is the Round 1 working tree. Timings below
+use Node 26.13.1 pinned to one logical CPU on an Intel Core i7-11850H.
 
-| Density | Base seeds | Baseline solved | Current solved | Baseline large | Current large |
-| --- | --- | ---: | ---: | ---: | ---: |
-| 0.50 | 1000, 2026 | 7/20 | 18/20 | 0/8 | 6/8 |
-| 0.51 | 1000, 2718, 73021 | 12/30 | 30/30 | 0/12 | 12/12 |
-| 0.53 | 1000, 31415, 104729 | 13/30 | 30/30 | 0/12 | 12/12 |
-| 0.55 | 1000, 6767, 196613 | 17/30 | 30/30 | 0/12 | 12/12 |
-| **Total** | | **49/110** | **108/110** | **0/44** | **42/44** |
+| Suite | Baseline solved | Round 2 solved | Baseline worst batch | Round 2 worst batch |
+| --- | ---: | ---: | ---: | ---: |
+| Round 1 mix, density 0.50–0.55 | 108/110 | 110/110 | 2.04 s | 2.93 s |
+| Mixed sizes, density 0.49–0.51 | 268/300 | 285/300 | 4.89 s | 19.78 s |
+| All 60–70 per side, density 0.49–0.51 | 44/60 | 48/60 | 9.70 s | 27.06 s |
+| All 60–70 per side, density 0.46–0.48 | 3/40 | 4/40 | 17.81 s | 30.13 s |
+| **Total** | **423/510** | **447/510** | | |
 
-Elapsed time per ten-puzzle set went from 8.7–11.9 s to 0.4–3.0 s.
-On 12 additional 0.51-density sets, 119/120 puzzles solved, including
-47/48 large puzzles. All 110 output files in the comparison matched
-byte-for-byte on a rerun. Three single-core stress sets with more
-failures and retries took 9.5–10.4 s. Actual contest timing depends on the
-sandbox CPU and Node version.
+For the 120 puzzles with both sides at least 60 in the mixed 0.49–0.51
+suite, the solved count rose from 90 to 105. Two additional batches of ten
+70×70 puzzles (base seed 69161, seed stride 7919) took 23.65 s at density
+0.49 and 34.95 s at density 0.46. They solved 4/10 and 0/10, respectively.
+All 110 Round 2 grids in the Round 1 suite produced identical hashes on
+rerun. Actual contest timing depends on the sandbox CPU and Node version.
 
 ## Layout
 
@@ -109,6 +118,7 @@ sandbox CPU and Node version.
 - `src/io.ts` — puzzle parsing, CLI input discovery, grid formatting.
 - `tests/solver.test.ts` — line propagation, solver, and IO tests.
 - `scripts/benchmark.ts`, `scripts/synthetic.ts` — benchmark and planted grids.
+- `scripts/contest-suite.ts` — larger deterministic batches and output hashes.
 
 ## License
 

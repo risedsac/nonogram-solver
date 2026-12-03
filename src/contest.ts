@@ -19,31 +19,64 @@ interface Entry {
   finished: boolean;
 }
 
-interface Pass {
+interface Pass extends Omit<LearningOptions,
+  "maxLineWork" | "maxClauseWork" | "maxSweeps" | "maxDecisions" | "preferredGrid"> {
   lines: [small: number, medium: number, large: number];
   sweeps: number;
   decisions: number;
-  period: number;
-  columnsFirst?: boolean;
-  reverseOrder?: boolean;
+  useGuide?: boolean;
 }
 
 const PASSES: Pass[] = [
-  { lines: [6500, 12000, 16000], sweeps: 250, decisions: 1900, period: 12 },
-  { lines: [12000, 25000, 41000], sweeps: 330, decisions: 2700, period: 8 },
-  { lines: [22000, 45000, 66000], sweeps: 400, decisions: 3400, period: 4, columnsFirst: true, reverseOrder: true },
+  { lines: [6500, 12000, 16000], sweeps: 250, decisions: 1900, sweepPeriod: 12 },
+  { lines: [12000, 25000, 41000], sweeps: 330, decisions: 2700, sweepPeriod: 8 },
+  { lines: [22000, 45000, 66000], sweeps: 400, decisions: 3400, sweepPeriod: 4, columnsFirst: true, reverseOrder: true },
 ];
 
 const EXTRA_PASSES: Pass[] = [
-  { lines: [30000, 58000, 84000], sweeps: 450, decisions: 4200, period: 16, columnsFirst: true },
-  { lines: [36000, 68000, 98000], sweeps: 500, decisions: 4900, period: 3, reverseOrder: true },
+  { lines: [30000, 58000, 84000], sweeps: 450, decisions: 4200, sweepPeriod: 16, columnsFirst: true },
+  { lines: [36000, 68000, 98000], sweeps: 500, decisions: 4900, sweepPeriod: 3, reverseOrder: true },
 ];
 
-/**
- * Give every puzzle a first pass before trying new branch orders on
- * unfinished ones. Spend the final two passes on at most three and two
- * puzzles, respectively, favoring the closest to a complete grid.
- */
+const FALLBACK_PASSES: Pass[] = [
+  {
+    lines: [46000, 100000, 155000], sweeps: 740, decisions: 8100, sweepPeriod: 8,
+    useGuide: true, columnsFirst: true, activityWeight: 0.35, restartConflicts: 550,
+  },
+  {
+    lines: [38000, 75000, 112000], sweeps: 410, decisions: 6000, sweepPeriod: 20,
+    activityWeight: 0.7, maxOdds: 64,
+  },
+  {
+    lines: [65000, 135000, 245000], sweeps: 590, decisions: 11500, sweepPeriod: 26,
+    reverseOrder: true, activityWeight: 0.8,
+  },
+  {
+    lines: [70000, 160000, 260000], sweeps: 820, decisions: 12500, sweepPeriod: 12,
+    columnsFirst: true, reverseOrder: true, activityWeight: 0.65, restartConflicts: 160,
+  },
+  {
+    lines: [75000, 170000, 280000], sweeps: 800, decisions: 12500, sweepPeriod: 14,
+    columnsFirst: true, activityWeight: 0.55, maxOdds: 52, restartConflicts: 250, minimizeLearned: 8,
+  },
+  {
+    lines: [115000, 270000, 540000], sweeps: 1120, decisions: 22000, sweepPeriod: 20,
+    activityWeight: 0.7, minimizeLearned: 16,
+  },
+  {
+    lines: [125000, 280000, 530000], sweeps: 1230, decisions: 22000, sweepPeriod: 16,
+    useGuide: true, guideStrength: 7, activityWeight: 0.55, restartConflicts: 400,
+  },
+];
+
+interface WorkBudget {
+  lineWork: number;
+  clauseWork: number;
+  sweeps: number;
+  decisions: number;
+}
+
+/** Initial passes give each puzzle a chance. Fallbacks share a batch budget. */
 export function solveContestBatch(puzzles: readonly Puzzle[]): ContestResult[] {
   const entries: Entry[] = puzzles.map(puzzle => ({
     puzzle,
@@ -59,20 +92,20 @@ export function solveContestBatch(puzzles: readonly Puzzle[]): ContestResult[] {
     },
   }));
 
-  const attempt = (entry: Entry, pass: Pass): void => {
+  const attempt = (entry: Entry, pass: Pass, budget?: WorkBudget): void => {
     const { puzzle, result } = entry;
     const { width, height } = puzzle;
     const side = Math.max(width, height);
     const tier = side >= 60 ? 2 : side >= 40 ? 1 : 0;
-    const maxLineWork = pass.lines[tier];
+    const { lines, sweeps, decisions, useGuide, ...strategy } = pass;
+    const maxLineWork = Math.min(lines[tier], budget?.lineWork ?? Infinity);
     const options: LearningOptions = {
+      ...strategy,
       maxLineWork,
-      maxClauseWork: maxLineWork * 24,
-      maxSweeps: side <= 128 ? pass.sweeps : 0,
-      maxDecisions: pass.decisions,
-      sweepPeriod: pass.period,
-      columnsFirst: pass.columnsFirst,
-      reverseOrder: pass.reverseOrder,
+      maxClauseWork: Math.min(maxLineWork * (budget ? 38 : 24), budget?.clauseWork ?? Infinity),
+      maxSweeps: side <= 128 ? Math.min(sweeps, budget?.sweeps ?? Infinity) : 0,
+      maxDecisions: Math.min(decisions, budget?.decisions ?? Infinity),
+      preferredGrid: useGuide ? result.grid : undefined,
     };
     try {
       entry.lines ??= [
@@ -84,6 +117,12 @@ export function solveContestBatch(puzzles: readonly Puzzle[]): ContestResult[] {
       result.decisions += found.decisions;
       result.lineWork += found.lineWork;
       result.sweeps += found.sweeps;
+      if (budget) {
+        budget.lineWork -= found.lineWork;
+        budget.clauseWork -= found.clauseWork;
+        budget.sweeps -= found.sweeps;
+        budget.decisions -= found.decisions;
+      }
       if (found.solved && !verifySolution(puzzle, found.grid)) {
         throw new Error("search returned a grid that does not match its clues");
       }
@@ -99,19 +138,36 @@ export function solveContestBatch(puzzles: readonly Puzzle[]): ContestResult[] {
     }
   };
 
+  const closestFirst = (): Entry[] => entries
+    .filter(entry => !entry.finished)
+    .sort((a, b) => {
+      const left = a.result;
+      const right = b.result;
+      return right.known * left.grid.length - left.known * right.grid.length ||
+        left.grid.length - right.grid.length;
+    });
+
   for (const pass of PASSES) {
     for (const entry of entries) if (!entry.finished) attempt(entry, pass);
   }
   EXTRA_PASSES.forEach((pass, index) => {
-    const remaining = entries
-      .filter(entry => !entry.finished)
-      .sort((a, b) => {
-        const left = a.result;
-        const right = b.result;
-        return right.known / right.grid.length - left.known / left.grid.length ||
-          left.grid.length - right.grid.length;
-      });
-    for (const entry of remaining.slice(0, 3 - index)) attempt(entry, pass);
+    for (const entry of closestFirst().slice(0, 3 - index)) attempt(entry, pass);
   });
+  // Ten grids near the upper size limit cost more per sweep and line check.
+  // Reserve more time for their initial passes by reducing fallback work.
+  const cells = entries.reduce((total, entry) => total + entry.result.grid.length, 0);
+  const scale = Math.max(0.5, 1 - Math.max(0, cells - 44_000) / 14_000);
+  const fallback: WorkBudget = {
+    lineWork: Math.floor(2_000_000 * scale),
+    clauseWork: Math.floor(76_000_000 * scale),
+    sweeps: Math.floor(9_200 * scale),
+    decisions: Math.floor(100_000 * scale),
+  };
+  for (const pass of FALLBACK_PASSES) {
+    for (const entry of closestFirst()) {
+      if (fallback.lineWork <= 0 || fallback.clauseWork <= 0 || fallback.decisions <= 0) break;
+      attempt(entry, pass, fallback);
+    }
+  }
   return entries.map(entry => entry.result);
 }

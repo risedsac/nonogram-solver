@@ -14,6 +14,12 @@ export interface LearningOptions {
   sweepPeriod: number;
   columnsFirst?: boolean;
   reverseOrder?: boolean;
+  preferredGrid?: Int8Array;
+  guideStrength?: number;
+  activityWeight?: number;
+  restartConflicts?: number;
+  maxOdds?: number;
+  minimizeLearned?: number;
 }
 
 export interface LearningResult {
@@ -48,6 +54,7 @@ export function learningSearch(
   const order = new Int32Array(total);
   const row = Int32Array.from(grid, (_, i) => Math.floor(i / width));
   const col = Int32Array.from(grid, (_, i) => height + i % width);
+  const unknown = Int32Array.from(lines, line => line.length);
   const indices = lines.map((line, i) =>
     Int32Array.from({ length: line.length }, (_, j) =>
       i < height ? i * width + j : j * width + i - height),
@@ -56,12 +63,15 @@ export function learningSearch(
   const retained = new Uint8Array(scratch.length);
   const premises = new Int32Array(total);
   const activity = new Float64Array(total);
+  const bias = new Float64Array(total);
+  const phase = new Uint8Array(total);
   const seen = new Int32Array(total);
+  const inClause = new Uint8Array(total);
   const queue: number[] = [];
   const queued = new Uint8Array(lines.length);
   const clauses: LearnedClause[] = [];
   const watchers = Array.from({ length: total * 2 }, (): number[] => []);
-  const beliefs = new GridBeliefs(puzzle.rowClues, puzzle.colClues, width, height);
+  const beliefs = new GridBeliefs(puzzle.rowClues, puzzle.colClues, width, height, options.maxOdds);
   let watchHead = 0;
   let decisions = 0;
   let lineWork = 0;
@@ -70,6 +80,14 @@ export function learningSearch(
   let conflictNumber = 0;
   let bump = 1;
   let inconsistent = false;
+  let restartInterval = options.restartConflicts ?? Infinity;
+  let nextRestart = restartInterval;
+  let refreshBeliefs = true;
+  const activityWeight = options.activityWeight ?? 0.25;
+  const guideStrength = options.guideStrength ?? 3;
+  const firstCell = options.reverseOrder ? total - 1 : 0;
+  const pastLastCell = options.reverseOrder ? -1 : total;
+  const direction = options.reverseOrder ? -1 : 1;
 
   const enqueue = (id: number): void => {
     if (queued[id]) return;
@@ -83,6 +101,8 @@ export function learningSearch(
     reason[cell] = because;
     order[cell] = trail.length;
     trail.push(cell);
+    unknown[row[cell]]--;
+    unknown[col[cell]]--;
     // Adding a value already forced by a line leaves that line closed.
     if (row[cell] !== because) enqueue(row[cell]);
     if (col[cell] !== because) enqueue(col[cell]);
@@ -90,7 +110,12 @@ export function learningSearch(
 
   const backjump = (depth: number): void => {
     const keep = depthStarts[depth];
-    while (trail.length > keep) grid[trail.pop()!] = UNKNOWN;
+    while (trail.length > keep) {
+      const cell = trail.pop()!;
+      grid[cell] = UNKNOWN;
+      unknown[row[cell]]++;
+      unknown[col[cell]]++;
+    }
     depthStarts.length = depth;
     watchHead = keep;
     queued.fill(0);
@@ -144,14 +169,13 @@ export function learningSearch(
       queued[id] = 0;
       const cells = indices[id];
       const line = lines[id];
-      let unknown = 0;
-      for (let i = 0; i < cells.length; i++) {
-        scratch[i] = grid[cells[i]];
-        unknown += Number(scratch[i] === UNKNOWN);
-      }
+      for (let i = 0; i < cells.length; i++) scratch[i] = grid[cells[i]];
       lineWork++;
-      if (!line.solve(scratch, unknown > 0)) return id;
-      if (unknown === 0) continue;
+      if (unknown[id] === 0) {
+        if (!line.matches(scratch)) return id;
+        continue;
+      }
+      if (!line.solve(scratch)) return id;
       for (let i = 0; i < cells.length; i++) {
         if (scratch[i] !== UNKNOWN || line.possible[i] === 3) continue;
         assign(cells[i], line.possible[i] === 1 ? 0 : 1, id);
@@ -159,6 +183,22 @@ export function learningSearch(
     }
     queue.length = 0;
     return NO_CONFLICT;
+  };
+
+  const refreshScores = (count: number): void => {
+    const steps = Math.min(options.maxSweeps - sweeps, count);
+    for (let i = 0; i < steps; i++) beliefs.sweep(grid, unknown, options.columnsFirst);
+    sweeps += steps;
+    // Beliefs can stay unchanged for several decisions, including after a
+    // backjump. Cache the preference for every cell that might reopen.
+    for (let cell = 0; cell < total; cell++) {
+      let odds = beliefs.odds(cell);
+      const preferred = options.preferredGrid?.[cell];
+      if (preferred === 0) odds /= guideStrength;
+      if (preferred === 1) odds *= guideStrength;
+      bias[cell] = Math.abs(odds - 1) / (odds + 1);
+      phase[cell] = Number(odds >= 1);
+    }
   };
 
   // Reconstruct a reason as it was when the cell was assigned. For a
@@ -194,6 +234,35 @@ export function learningSearch(
       }
     }
     return size;
+  };
+
+  // Drop a learned literal if the earlier assignments still in the clause
+  // reproduce its original implication. Root facts are always available.
+  const minimize = (learned: number[], limit: number): void => {
+    for (const literal of learned) inClause[literal >> 1] = 1;
+    let write = 1;
+    for (let i = 1; i < learned.length; i++) {
+      const literal = learned[i];
+      const cell = literal >> 1;
+      const why = reason[cell];
+      let implied = false;
+      if (limit > 0 && why >= 0 && why < lines.length && lineWork < options.maxLineWork) {
+        limit--;
+        lineWork++;
+        const cells = indices[why];
+        for (let j = 0; j < cells.length; j++) {
+          const other = cells[j];
+          if (other === cell) scratch[j] = literal & 1;
+          else scratch[j] = level[other] === 0 || (inClause[other] && order[other] < order[cell])
+            ? grid[other] : UNKNOWN;
+        }
+        implied = !lines[why].solve(scratch, false);
+      }
+      if (implied) inClause[cell] = 0;
+      else learned[write++] = literal;
+    }
+    learned.length = write;
+    for (const literal of learned) inClause[literal >> 1] = 0;
   };
 
   // Resolve backwards until the new clause has just one literal at the
@@ -251,6 +320,7 @@ export function learningSearch(
         inconsistent = true;
         break;
       }
+      if (options.minimizeLearned && learned.length > 2) minimize(learned, options.minimizeLearned);
       let depth = 0;
       let second = 1;
       for (let i = 1; i < learned.length; i++) {
@@ -283,18 +353,20 @@ export function learningSearch(
     }
     if (decisions >= options.maxDecisions) break;
 
-    const refresh = decisions === 0 ? 8 : decisions % options.sweepPeriod === 0 ? 2 : 0;
-    const sweepCount = Math.min(options.maxSweeps - sweeps, refresh);
-    for (let i = 0; i < sweepCount; i++) beliefs.sweep(grid, options.columnsFirst);
-    sweeps += sweepCount;
+    if (conflictNumber >= nextRestart) {
+      if (depthStarts.length > 0) backjump(0);
+      restartInterval = Math.ceil(restartInterval * 1.5);
+      nextRestart = conflictNumber + restartInterval;
+      refreshBeliefs = true;
+    }
+    if (refreshBeliefs) refreshScores(8);
+    else if (sweeps < options.maxSweeps && decisions % options.sweepPeriod === 0) refreshScores(2);
+    refreshBeliefs = false;
     let next = UNKNOWN;
     let score = -1;
-    for (let step = 0; step < total; step++) {
-      const cell = options.reverseOrder ? total - 1 - step : step;
+    for (let cell = firstCell; cell !== pastLastCell; cell += direction) {
       if (grid[cell] !== UNKNOWN) continue;
-      const odds = beliefs.odds(cell);
-      const bias = Math.abs(odds - 1) / (odds + 1);
-      const value = bias + 0.25 * Math.min(1, activity[cell] / bump);
+      const value = bias[cell] + activityWeight * Math.min(1, activity[cell] / bump);
       if (value > score) {
         score = value;
         next = cell;
@@ -302,7 +374,7 @@ export function learningSearch(
     }
     decisions++;
     depthStarts.push(trail.length);
-    assign(next, Number(beliefs.odds(next) >= 1), UNKNOWN);
+    assign(next, phase[next], UNKNOWN);
   }
   return { grid: best, known: bestKnown, solved: false, inconsistent, decisions, lineWork, sweeps, clauseWork };
 }

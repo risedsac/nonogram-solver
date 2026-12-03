@@ -241,6 +241,25 @@ test("bitset propagation crosses automaton word boundaries", () => {
   assert.deepEqual(automaton.possible, expected);
 });
 
+test("two-word line propagation agrees with enumeration across the word boundary", () => {
+  const clue = [29, 5, 26];
+  const complete = clue.flatMap(size => [...new Array<number>(size).fill(1), 0, 0]);
+  const holes = [0, 28, 29, 30, 31, 32, 33, 35, 36, 65];
+  const partial = Int8Array.from(complete);
+  for (const hole of holes) partial[hole] = -1;
+  const line = new LineAutomaton(clue, complete.length);
+  const expected = Uint8Array.from(partial, value => value < 0 ? 0 : 1 << value);
+  for (let bits = 0; bits < 1 << holes.length; bits++) {
+    const candidate = complete.slice();
+    holes.forEach((hole, i) => { candidate[hole] = (bits >> i) & 1; });
+    const matches = JSON.stringify(clueOfLine(candidate)) === JSON.stringify(clue);
+    assert.equal(line.matches(Int8Array.from(candidate)), matches);
+    if (matches) for (const hole of holes) expected[hole] |= 1 << candidate[hole];
+  }
+  assert.equal(line.solve(partial), true);
+  assert.deepEqual(line.possible, expected);
+});
+
 test("a line explanation keeps enough assignments to refute the opposite value", () => {
   const automaton = new LineAutomaton([3], 6);
   const line = new Int8Array([1, -1, 0, -1, -1, 1]);
@@ -285,5 +304,15 @@ test("contest work budgets solve and repeat a large planted puzzle", () => {
   assert.equal(first.solved, true);
   assert.equal(verifySolution(puzzle, first.grid), true);
   assert.ok(first.decisions > 0 && first.sweeps > 0);
+  assert.deepEqual(second, first);
+});
+
+test("contest fallbacks solve a missed puzzle deterministically", () => {
+  const { puzzle } = plantedPuzzle(60, 62, 0.50, 1000 + 6 * 7919);
+  const [first] = solveContestBatch([puzzle]);
+  const [second] = solveContestBatch([puzzle]);
+  assert.ok(first.attempts > 5);
+  assert.equal(first.solved, true);
+  assert.equal(verifySolution(puzzle, first.grid), true);
   assert.deepEqual(second, first);
 });

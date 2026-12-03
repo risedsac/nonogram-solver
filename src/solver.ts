@@ -133,11 +133,22 @@ export class LineAutomaton {
     this.possible = new Uint8Array(length);
   }
 
+  /** Check the runs of an already assigned line. */
+  matches(line: Int8Array): boolean {
+    let state = this.start;
+    for (let i = 0; i < this.length; i++) {
+      state = (line[i] === FILLED ? this.transFilled : this.transEmpty)[state];
+      if (state < 0) return false;
+    }
+    return this.accept[state] === 1;
+  }
+
   /**
    * Test feasibility from the known cells in `line`. Unless only a
    * feasibility check was requested, also fill `possible` on success.
    */
   solve(line: Int8Array, findSupports = true): boolean {
+    if (this.words === 2) return this.solveTwoWords(line, findSupports);
     const n = this.length;
     const words = this.words;
     const forward = this.forward;
@@ -189,6 +200,57 @@ export class LineAutomaton {
         supportEmpty |= forward[base + w] & allowEmpty;
         supportFilled |= forward[base + w] & allowFilled;
       }
+      this.possible[pos] = Number(supportEmpty !== 0) + 2 * Number(supportFilled !== 0);
+    }
+    return true;
+  }
+
+  // Most contest-sized lines use two words. Keep their states in locals
+  // and save the forward states needed to recover exact supports.
+  private solveTwoWords(line: Int8Array, findSupports: boolean): boolean {
+    const forward = this.forward;
+    const waitLo = this.wait[0];
+    const waitHi = this.wait[1];
+    const emptyLo = this.advanceEmpty[0];
+    const emptyHi = this.advanceEmpty[1];
+    const filledLo = this.advanceFilled[0];
+    const filledHi = this.advanceFilled[1];
+    let lo = 1;
+    let hi = 0;
+    forward[0] = lo;
+    forward[1] = hi;
+    for (let pos = 0, next = 2; pos < this.length; pos++, next += 2) {
+      const cell = line[pos];
+      const empty = cell !== FILLED ? -1 : 0;
+      const filled = cell !== EMPTY ? -1 : 0;
+      const goLo = lo & ((emptyLo & empty) | (filledLo & filled));
+      const goHi = hi & ((emptyHi & empty) | (filledHi & filled));
+      lo = (lo & waitLo & empty) | (goLo << 1);
+      hi = (hi & waitHi & empty) | (goHi << 1) | (goLo >>> 31);
+      if ((lo | hi) === 0) return false;
+      forward[next] = lo;
+      forward[next + 1] = hi;
+    }
+    const finalBit = 1 << ((this.stateCount - 2) & 31);
+    if ((hi & finalBit) === 0) return false;
+    if (!findSupports) return true;
+
+    lo = 0;
+    hi = finalBit;
+    for (let pos = this.length - 1, base = pos * 2; pos >= 0; pos--, base -= 2) {
+      const cell = line[pos];
+      const empty = cell !== FILLED ? -1 : 0;
+      const filled = cell !== EMPTY ? -1 : 0;
+      const shiftLo = (lo >>> 1) | (hi << 31);
+      const shiftHi = hi >>> 1;
+      const allowEmptyLo = ((lo & waitLo) | (shiftLo & emptyLo)) & empty;
+      const allowEmptyHi = ((hi & waitHi) | (shiftHi & emptyHi)) & empty;
+      const allowFilledLo = shiftLo & filledLo & filled;
+      const allowFilledHi = shiftHi & filledHi & filled;
+      lo = allowEmptyLo | allowFilledLo;
+      hi = allowEmptyHi | allowFilledHi;
+      const supportEmpty = (forward[base] & allowEmptyLo) | (forward[base + 1] & allowEmptyHi);
+      const supportFilled = (forward[base] & allowFilledLo) | (forward[base + 1] & allowFilledHi);
       this.possible[pos] = Number(supportEmpty !== 0) + 2 * Number(supportFilled !== 0);
     }
     return true;

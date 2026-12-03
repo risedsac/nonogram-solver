@@ -7,7 +7,10 @@ export class LineBeliefs {
   private readonly forward: Float64Array;
   private readonly blockWeight: Float64Array;
   private readonly oddsPrefix: Float64Array;
-  private readonly emptyPrefix: Int32Array;
+  private readonly previousEmpty: Int32Array;
+  private readonly nextEmpty: Int32Array;
+  private readonly lower: Int32Array;
+  private readonly upper: Int32Array;
   private readonly differences: Float64Array;
   private readonly clue: number[];
   private readonly length: number;
@@ -26,7 +29,10 @@ export class LineBeliefs {
     this.forward = new Float64Array(cells);
     this.blockWeight = new Float64Array(cells);
     this.oddsPrefix = new Float64Array(length + 1);
-    this.emptyPrefix = new Int32Array(length + 1);
+    this.previousEmpty = new Int32Array(length + 1);
+    this.nextEmpty = new Int32Array(length + 1);
+    this.lower = new Int32Array(clue.length);
+    this.upper = new Int32Array(clue.length);
     this.differences = new Float64Array(length + 1);
   }
 
@@ -39,23 +45,57 @@ export class LineBeliefs {
       return;
     }
     const weights = this.oddsPrefix;
-    const empties = this.emptyPrefix;
+    const previousEmpty = this.previousEmpty;
+    const nextEmpty = this.nextEmpty;
     weights[0] = 1;
+    previousEmpty[0] = -1;
+    nextEmpty[n] = n;
     for (let i = 0; i < n; i++) {
       weights[i + 1] = weights[i] * (line[i] < 0 ? odds[i] : 1);
-      empties[i + 1] = empties[i] + Number(line[i] === 0);
+      previousEmpty[i + 1] = line[i] === 0 ? i : previousEmpty[i];
+    }
+    for (let i = n - 1; i >= 0; i--) {
+      nextEmpty[i] = line[i] === 0 ? i : nextEmpty[i + 1];
+    }
+    // Greedily place blocks from both ends, respecting known empty cells.
+    // Any valid start falls between these bounds, even with known fills.
+    const lower = this.lower;
+    const upper = this.upper;
+    let start = 0;
+    for (let block = 0; block < clue.length; block++) {
+      const len = clue[block];
+      while (start + len <= n && previousEmpty[start + len] >= start) {
+        start = previousEmpty[start + len] + 1;
+      }
+      if (start + len > n) {
+        filled.fill(0.5, 0, n);
+        return;
+      }
+      lower[block] = start - this.starts[block];
+      start += len + 1;
+    }
+    let end = n;
+    for (let block = clue.length - 1; block >= 0; block--) {
+      const len = clue[block];
+      while (nextEmpty[end - len] < end) end = nextEmpty[end - len];
+      upper[block] = end - len - this.starts[block];
+      end -= len + 1;
     }
     const fwd = this.forward;
     const blockWeight = this.blockWeight;
     for (let block = 0; block < clue.length; block++) {
       const len = clue[block];
       const base = block * stride;
-      let prefix = block === 0 ? 1 : 0;
-      for (let j = 0, start = this.starts[block]; j < stride; j++, start++) {
+      const first = block === 0;
+      let prefix = first ? 1 : 0;
+      const previousUpper = first ? -1 : upper[block - 1];
+      let j = first ? 0 : lower[block - 1];
+      for (let start = this.starts[block] + j; j <= upper[block]; j++, start++) {
         if (start > 0 && line[start - 1] === 1) prefix = 0;
-        else if (block > 0) prefix += fwd[base - stride + j];
+        else if (j <= previousUpper) prefix += fwd[base - stride + j];
+        if (j < lower[block]) continue;
         const end = start + len;
-        const weight = empties[end] === empties[start] ? weights[end] / weights[start] : 0;
+        const weight = previousEmpty[end] < start ? weights[end] / weights[start] : 0;
         blockWeight[base + j] = weight;
         fwd[base + j] = prefix * weight;
       }
@@ -70,10 +110,13 @@ export class LineBeliefs {
       const base = block * stride;
       const last = block === clue.length - 1;
       let suffix = last ? 1 : 0;
-      for (let j = stride - 1, start = this.starts[block] + j; j >= 0; j--, start--) {
+      const nextLower = last ? stride : lower[block + 1];
+      let j = last ? stride - 1 : upper[block + 1];
+      for (let start = this.starts[block] + j; j >= lower[block]; j--, start--) {
         const end = start + len;
         if (end < n && line[end] === 1) suffix = 0;
-        else if (!last) suffix += fwd[base + stride + j];
+        else if (j >= nextLower) suffix += fwd[base + stride + j];
+        if (j > upper[block]) continue;
         const weight = fwd[base + j] * suffix;
         fwd[base + j] = blockWeight[base + j] * suffix;
         diff[start] += weight;
@@ -102,10 +145,12 @@ export class GridBeliefs {
 
   private readonly width: number;
   private readonly height: number;
+  private readonly maxOdds: number;
 
-  constructor(rowClues: number[][], colClues: number[][], width: number, height: number) {
+  constructor(rowClues: number[][], colClues: number[][], width: number, height: number, maxOdds = 24) {
     this.width = width;
     this.height = height;
+    this.maxOdds = maxOdds;
     this.rows = rowClues.map(clue => new LineBeliefs(clue, width));
     this.cols = colClues.map(clue => new LineBeliefs(clue, height));
     this.rowOdds = new Float64Array(width * height).fill(1);
@@ -116,24 +161,26 @@ export class GridBeliefs {
     this.filled = new Float64Array(size);
   }
 
-  sweep(grid: Int8Array, columnsFirst = false): void {
+  sweep(grid: Int8Array, unknown: Int32Array, columnsFirst = false): void {
     if (columnsFirst) {
-      this.updateColumns(grid);
-      this.updateRows(grid);
+      this.updateColumns(grid, unknown);
+      this.updateRows(grid, unknown);
     } else {
-      this.updateRows(grid);
-      this.updateColumns(grid);
+      this.updateRows(grid, unknown);
+      this.updateColumns(grid, unknown);
     }
   }
 
-  private updateRows(grid: Int8Array): void {
+  private updateRows(grid: Int8Array, unknown: Int32Array): void {
     for (let r = 0; r < this.height; r++) {
+      if (unknown[r] === 0) continue;
       this.update(grid, this.rows[r], r * this.width, 1, this.width, this.colOdds, this.rowOdds);
     }
   }
 
-  private updateColumns(grid: Int8Array): void {
+  private updateColumns(grid: Int8Array, unknown: Int32Array): void {
     for (let c = 0; c < this.width; c++) {
+      if (unknown[this.height + c] === 0) continue;
       this.update(grid, this.cols[c], c, this.width, this.height, this.rowOdds, this.colOdds);
     }
   }
@@ -146,13 +193,10 @@ export class GridBeliefs {
     grid: Int8Array, clue: LineBeliefs, start: number, step: number, length: number,
     source: Float64Array, target: Float64Array,
   ): void {
-    let unknown = 0;
     for (let i = 0, index = start; i < length; i++, index += step) {
       this.line[i] = grid[index];
       this.incoming[i] = source[index];
-      unknown += Number(grid[index] < 0);
     }
-    if (unknown === 0) return;
     clue.marginals(this.line, this.incoming, this.filled);
     for (let i = 0, index = start; i < length; i++, index += step) {
       if (grid[index] >= 0) continue;
@@ -160,7 +204,7 @@ export class GridBeliefs {
       // Remove this cell's incoming odds to get the line's own message.
       // Damping and capped odds limit oscillation on the grid's cycles.
       const message = (p / (1 - p)) / this.incoming[i];
-      target[index] = Math.sqrt(target[index] * Math.max(1 / 24, Math.min(24, message)));
+      target[index] = Math.sqrt(target[index] * Math.max(1 / this.maxOdds, Math.min(this.maxOdds, message)));
     }
   }
 }
